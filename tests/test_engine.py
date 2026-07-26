@@ -383,6 +383,26 @@ def test_provider_extras_persist_on_message_and_survive_outbound(tmp_path):
     assert "ts" not in outbound  # display sidecars still stripped
 
 
+def test_kimi_reasoning_display_and_replay_histories_stay_separate(tmp_path):
+    """Visible reasoning is stripped from provider input; K3's private replay copy survives
+    until the Kimi provider converts it back to its public wire field."""
+    turn = AssistantTurn(
+        text="ok",
+        finish_reason="stop",
+        reasoning="private thought",
+        extras={"_kimi": {"reasoning_content": "private thought"}},
+    )
+    engine, _ = _engine(tmp_path, [turn])
+    _collect(engine, "hi")
+
+    persisted = engine.messages[-1]
+    assert persisted["reasoning"] == "private thought"
+    assert persisted["_kimi"] == {"reasoning_content": "private thought"}
+    outbound = engine._outbound_messages()[-1]
+    assert "reasoning" not in outbound
+    assert outbound["_kimi"] == {"reasoning_content": "private thought"}
+
+
 def test_switch_model_appends_notice_only_midsession(tmp_path):
     engine, _ = _engine(tmp_path, [_text_turn("ok")])
     # Fresh session: first bind is silent.

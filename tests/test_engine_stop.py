@@ -338,7 +338,7 @@ def test_stop_during_thinking_keeps_partial_reasoning(tmp_path):
         provider=EndlessThinkingProvider(),
         registry=ToolRegistry(),
         permissions=PermissionEngine(workspace_root=tmp_path),
-        model="gpt-5.5",
+        model="kimi:kimi-k3",
     )
 
     async def run():
@@ -353,6 +353,36 @@ def test_stop_during_thinking_keeps_partial_reasoning(tmp_path):
     assert events[-1].type == EventType.INTERRUPTED
     partial = engine.messages[-2]  # [-1] is the interrupted notice
     assert partial["role"] == "assistant" and partial["reasoning"].startswith("t0 ")
+    assert partial["_kimi"]["reasoning_content"] == partial["reasoning"]
+
+
+def test_kimi_provider_error_keeps_partial_reasoning_for_replay(tmp_path):
+    class FailingThinkingProvider(ProviderClient):
+        def complete(self, **kwargs):  # pragma: no cover
+            raise NotImplementedError
+
+        def capabilities(self, model):
+            return ModelCapabilities()
+
+        def stream(self, *, model, messages, tools=None, **settings):
+            yield StreamChunk(reasoning_delta="partial thought")
+            raise RuntimeError("provider went away")
+
+    engine = TurnEngine(
+        provider=FailingThinkingProvider(),
+        registry=ToolRegistry(),
+        permissions=PermissionEngine(workspace_root=tmp_path),
+        model="kimi:kimi-k3",
+    )
+
+    async def run():
+        return [ev async for ev in engine.run("go")]
+
+    events = asyncio.run(run())
+    assert events[-1].type == EventType.ERROR
+    partial = engine.messages[-2]
+    assert partial["reasoning"] == "partial thought"
+    assert partial["_kimi"] == {"reasoning_content": "partial thought"}
 
 
 def test_retry_survives_model_switches(tmp_path):

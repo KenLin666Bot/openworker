@@ -29,8 +29,9 @@
 # `.ocw-notary.env` one directory ABOVE the repo (shared by every clone/worktree on a machine,
 # never committed). Vars missing → the DMG is still produced, with a loud warning.
 #
-# LOCAL ITERATION: leave APPLE_SIGNING_IDENTITY unset for a fully unsigned dev build, or set
-# OCW_SKIP_NOTARIZE=1 to sign but skip the slow notary round-trip. Neither is distributable.
+# LOCAL ITERATION: set OCW_ADHOC_SIGN=1 for a locally valid ad-hoc-signed app (not
+# distributable), leave both signing variables unset for a fully unsigned dev build, or set
+# OCW_SKIP_NOTARIZE=1 with a real Developer ID to skip only the slow notary round-trip.
 #
 # Experimental (use-at-your-own-risk) connectors are EXCLUDED from this build by default —
 # the spec strips coworker.connectors.experimental. Self-builders can opt in with:
@@ -148,10 +149,21 @@ fi
 # under set -u on macOS's stock bash 3.2 — hit by keyless (fresh-clone) builds.
 ( cd "$GUI" && npm run tauri build -- --bundles app ${UPDATER_OVERLAY[@]+"${UPDATER_OVERLAY[@]}"} )
 
+APP_BUNDLE="$GUI/src-tauri/target/release/bundle/macos/$APP.app"
+if [ -z "${APPLE_SIGNING_IDENTITY:-}" ] && [ "${OCW_ADHOC_SIGN:-}" = "1" ]; then
+  echo "    ad-hoc signing local app bundle"
+  # Tauri leaves a partially signed main executable in keyless builds. Re-sign the
+  # completed bundle recursively so the embedded PyInstaller sidecar and its Mach-Os
+  # form one locally valid code-signing graph. Ad-hoc signatures carry no trust chain
+  # and cannot be notarized or distributed.
+  codesign --force --deep --sign - "$APP_BUNDLE"
+  codesign --verify --deep --strict "$APP_BUNDLE"
+fi
+
 echo "==> [4/5] hdiutil: wrapping into .dmg"
 BUNDLE="$GUI/src-tauri/target/release/bundle"
 STAGING="$(mktemp -d)"
-cp -R "$BUNDLE/macos/$APP.app" "$STAGING/"
+cp -R "$APP_BUNDLE" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 # Background art (arrow + "drag to Applications") — hidden folder Finder reads for the window.
 # A HiDPI TIFF (1x + native 2x reps) so text/arrow stay crisp on Retina; a plain 1x PNG would
@@ -263,7 +275,11 @@ elif [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     echo "    (env, \$OCW_NOTARY_ENV, or $NOTARY_ENV)."
   fi
 else
-  echo "    (unsigned dev build — set APPLE_SIGNING_IDENTITY for a distributable DMG)"
+  if [ "${OCW_ADHOC_SIGN:-}" = "1" ]; then
+    echo "    (ad-hoc-signed local build — not notarized or distributable)"
+  else
+    echo "    (unsigned dev build — set APPLE_SIGNING_IDENTITY for a distributable DMG)"
+  fi
 fi
 
 echo ""

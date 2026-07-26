@@ -488,6 +488,10 @@ fn show_main(app: &tauri::AppHandle) {
 // artifacts are minisign-verified against the pubkey in tauri.conf.json before
 // anything is installed; the manifest lives at the endpoints configured there
 // (download.openworker.com → GitHub Releases).
+//
+// This fork intentionally ships without an updater endpoint or public key until
+// it owns a matching private signing key and release pipeline.
+const SELF_UPDATE_ENABLED: bool = false;
 
 #[derive(serde::Serialize)]
 struct UpdateInfo {
@@ -497,6 +501,9 @@ struct UpdateInfo {
 
 #[tauri::command]
 async fn check_for_update(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+    if !SELF_UPDATE_ENABLED {
+        return Ok(None);
+    }
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
     let update = updater.check().await.map_err(|e| e.to_string())?;
@@ -516,6 +523,9 @@ async fn download_update(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<(), String> {
+    if !SELF_UPDATE_ENABLED {
+        return Err("automatic updates are disabled for this fork".into());
+    }
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
     let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
@@ -525,7 +535,11 @@ async fn download_update(
     // (Guard scope stays sync: a std MutexGuard must not live across an await.)
     {
         let slot = pending.0.lock().unwrap();
-        if slot.as_ref().map(|(v, _)| v == &update.version).unwrap_or(false) {
+        if slot
+            .as_ref()
+            .map(|(v, _)| v == &update.version)
+            .unwrap_or(false)
+        {
             return Ok(());
         }
     }
@@ -550,6 +564,9 @@ async fn install_update(
     app: tauri::AppHandle,
     pending: tauri::State<'_, PendingUpdate>,
 ) -> Result<(), String> {
+    if !SELF_UPDATE_ENABLED {
+        return Err("automatic updates are disabled for this fork".into());
+    }
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|e| e.to_string())?;
     let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
@@ -588,7 +605,7 @@ pub fn run() {
         std::env::consts::OS
     );
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         // MUST be the first plugin: when a second launch happens (e.g. the user relaunches
         // while the window is closed-to-tray), this fires in the ALREADY-running instance to
         // surface its healthy window, and the second process exits before it can spawn a
@@ -596,8 +613,11 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main(app);
         }))
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    if SELF_UPDATE_ENABLED {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    builder
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,

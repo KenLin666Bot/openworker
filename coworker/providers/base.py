@@ -29,9 +29,10 @@ class AssistantTurn:
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: Optional[str] = None
     raw: Any = field(default=None, repr=False, compare=False)
-    # The model's thinking text (DeepSeek reasoning_content, Gemini thought summaries, …).
+    # The model's thinking text (Kimi/DeepSeek reasoning_content, Gemini thought summaries, …).
     # Display-only: persisted on the assistant message as the `reasoning` sidecar and shown
-    # in the GUI, but stripped before every provider call — never replayed as context.
+    # in the GUI, but stripped before every provider call. Providers that require replay keep
+    # a separate private wire sidecar in `extras` (e.g. `_kimi.reasoning_content`).
     reasoning: Optional[str] = None
     # Provider-private sidecars to persist on the canonical assistant message
     # (underscore-prefixed keys, e.g. `_gemini` thought signatures). Contract: the

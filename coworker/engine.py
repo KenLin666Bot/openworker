@@ -309,9 +309,16 @@ class TurnEngine:
             def _partial_turn() -> AssistantTurn:
                 # What the user watched arrive — text and thinking, NO tool calls (any
                 # half-formed calls would either orphan or execute against the stop).
+                reasoning = "".join(streamed_reasoning) or None
+                extras = (
+                    {"_kimi": {"reasoning_content": reasoning}}
+                    if reasoning and self.model.lower().startswith("kimi:")
+                    else {}
+                )
                 return AssistantTurn(
                     text="".join(streamed) or None,
-                    reasoning="".join(streamed_reasoning) or None,
+                    reasoning=reasoning,
+                    extras=extras,
                 )
 
             try:
