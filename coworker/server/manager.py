@@ -1497,6 +1497,10 @@ class SessionManager:
         topped up with the compat-vendor extras the matrix doesn't vouch for."""
         if name == "ollama":
             return [m.split(":", 1)[-1] for m in self._ollama_models()]
+        if name == "anthropic":
+            gateway_models = self._anthropic_gateway_models()
+            if gateway_models is not None:
+                return gateway_models
         from ..providers.matrix import models_for_provider
 
         return list(
@@ -1505,8 +1509,38 @@ class SessionManager:
             )
         )
 
+    @staticmethod
+    def _clean_provider_model_ids(values: Any) -> list[str]:
+        """Validate exact provider model ids without rewriting their namespaces."""
+        cleaned: list[str] = []
+        for value in values if isinstance(values, list) else []:
+            if (
+                isinstance(value, str)
+                and value
+                and value == value.strip()
+                and len(value) <= 512
+                and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+                and value not in cleaned
+            ):
+                cleaned.append(value)
+        return cleaned
+
+    def _anthropic_gateway_models(self) -> Optional[list[str]]:
+        """Exact `/v1/models` ids for a configured Anthropic-compatible gateway.
+
+        ``None`` means the official endpoint (use the curated Anthropic matrix);
+        an empty list means a custom endpoint exists but has not been verified yet.
+        """
+        profile = self.secrets.get("provider:anthropic") or {}
+        if not profile.get("base_url"):
+            return None
+        return self._clean_provider_model_ids(profile.get("available_models"))
+
     def set_provider(
-        self, name: str, fields: Optional[dict[str, Any]]
+        self,
+        name: str,
+        fields: Optional[dict[str, Any]],
+        available_models: Optional[list[Any]] = None,
     ) -> dict[str, Any]:
         """Store a provider's config in its `provider:<name>` SecretStore profile and rebuild
         its cached client. Merges provided fields into any existing profile."""
@@ -1515,17 +1549,37 @@ class SessionManager:
             return {"ok": False, "error": f"unknown provider: {name}"}
         fields = fields or {}
         profile = dict(self.secrets.get(f"provider:{name}") or {})
+        previous_base_url = profile.get("base_url")
         for f in d.fields:
             if f.key not in fields:
                 continue
             val = fields.get(f.key)
             if isinstance(val, str):
                 val = val.strip()
+            if name == "anthropic" and f.key == "base_url":
+                from ..providers.anthropic_provider import (
+                    normalize_anthropic_base_url,
+                )
+
+                try:
+                    val = normalize_anthropic_base_url(val)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
             if val:
                 profile[f.key] = val
             elif not f.required:
                 profile.pop(f.key, None)
-        missing = [f.label for f in d.fields if f.required and not profile.get(f.key)]
+        missing = [
+            f.label
+            for f in d.fields
+            if f.required
+            and not profile.get(f.key)
+            and not (
+                f.key == "api_key"
+                and d.env_key
+                and (os.environ.get(d.env_key) or "").strip()
+            )
+        ]
         if missing:
             return {"ok": False, "error": "missing: " + ", ".join(missing)}
         # A (re)pasted key stamps its save date — Settings shows "key added <date>" so stale
@@ -1534,20 +1588,50 @@ class SessionManager:
             from datetime import date
 
             profile["key_set_at"] = date.today().isoformat()
+        if name == "anthropic":
+            current_base_url = profile.get("base_url")
+            if not current_base_url:
+                profile.pop("available_models", None)
+            elif available_models is not None:
+                profile["available_models"] = self._clean_provider_model_ids(
+                    available_models
+                )
+            elif current_base_url != previous_base_url:
+                # A model directory belongs to one exact gateway root and must never
+                # bleed into a newly configured endpoint.
+                profile.pop("available_models", None)
         self.secrets.put(f"provider:{name}", profile)
         self._refresh_provider(name)
         # Convenience: if the provider recommends a model and it's actually available, add it to
         # the curated list so it shows up in the composer right after configuring the provider.
-        rec = d.recommended_model
+        suggested = self._suggested_models(name)
+        rec = d.recommended_model if d.recommended_model in suggested else None
+        if name == "anthropic" and profile.get("base_url") and not rec and suggested:
+            # Gateways often expose aliases or a subset of official models. The first
+            # exact id returned by `/v1/models` is a real option; the official default
+            # is not assumed to exist.
+            rec = suggested[0]
         added: Optional[str] = None
-        if rec and rec in self._suggested_models(name):
+        if rec:
             # OpenAI models stay bare (the router's default); others carry their prefix.
             added = rec if name == "openai" else f"{name}:{rec}"
-            self.add_model(added)
+            from ..providers.matrix import MATRIX
+
+            if added in MATRIX:
+                self.add_model(added)
         # First working provider wins the default: if the current default model belongs to a
         # provider with no usable config (the fresh-install gpt-5.6-sol case), switch the default to
         # this provider's model. A default that already works is never stolen.
-        if added and not self._provider_configured(self._model_provider(self.model)):
+        current_anthropic_model_missing_after_endpoint_change = (
+            name == "anthropic"
+            and self._model_provider(self.model) == "anthropic"
+            and self.model.split(":", 1)[-1] not in suggested
+            and bool(profile.get("base_url") or previous_base_url)
+        )
+        if added and (
+            not self._provider_configured(self._model_provider(self.model))
+            or current_anthropic_model_missing_after_endpoint_change
+        ):
             self.set_default_model(added)
         return {"ok": True, "provider": name, "recommended_model": rec}
 
@@ -1578,7 +1662,15 @@ class SessionManager:
         api_key = (fields.get("api_key") or profile.get("api_key") or "").strip()
         if not api_key and d.env_key:
             api_key = os.environ.get(d.env_key, "").strip()
-        base_url = (fields.get("base_url") or profile.get("base_url") or "").strip()
+        # An explicitly blank endpoint means "return to the provider's official API".
+        # Do not fall back to the stored custom root in that case; otherwise a user could
+        # never verify and save removal of an existing gateway.
+        base_url_value = (
+            fields.get("base_url")
+            if "base_url" in fields
+            else profile.get("base_url")
+        )
+        base_url = str(base_url_value or "").strip()
         if d.needs_key and not api_key:
             return {"ok": False, "error": "Enter an API key to test."}
         return verify_provider_key(name, api_key=api_key, base_url=base_url)
@@ -1690,7 +1782,20 @@ class SessionManager:
         user = self._prefs.get("models")
         user = user if isinstance(user, list) else []
         hidden = set(self._prefs.get("hidden_models") or [])
-        models = [m for m in [*MATRIX, *user] if m not in hidden]
+        gateway_models = self._anthropic_gateway_models()
+        matrix_models = list(MATRIX)
+        dynamic_models: list[str] = []
+        if gateway_models is not None:
+            available = {f"anthropic:{model}" for model in gateway_models}
+            matrix_models = [
+                model
+                for model in matrix_models
+                if not model.startswith("anthropic:") or model in available
+            ]
+            dynamic_models = [f"anthropic:{model}" for model in gateway_models]
+        models = [
+            m for m in [*matrix_models, *dynamic_models, *user] if m not in hidden
+        ]
         return list(dict.fromkeys([self.model, *models]))
 
     def add_model(self, model: str) -> dict[str, Any]:
@@ -1753,13 +1858,17 @@ class SessionManager:
             selectable.insert(0, self.model)
         from ..providers.matrix import model_labels
 
+        labels = model_labels()
+        for model in self._anthropic_gateway_models() or []:
+            labels.setdefault(f"anthropic:{model}", model)
+
         return {
             "provider": "openai",
             "model": self.model,
             "models": selectable,
             # Curated-matrix display names ({full id → "GLM-5.2 · via Together"}) so every
             # picker shows human labels; custom models absent here render their raw id.
-            "model_labels": model_labels(),
+            "model_labels": labels,
             "has_key": env_key or stored,
             # Provider-agnostic "can this default model actually run?" — true when the default
             # model's provider is configured (any provider, not just OpenAI). Drives the GUI's

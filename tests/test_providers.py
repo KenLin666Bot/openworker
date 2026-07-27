@@ -111,6 +111,15 @@ def test_capabilities_known_models():
     assert capabilities_for("deepseek-chat").tools is True
 
 
+def test_unknown_anthropic_compatible_model_uses_conservative_media_capabilities():
+    caps = capabilities_for("anthropic:gateway/deployment:latest")
+    assert caps.tools is True
+    assert caps.streaming is True
+    assert caps.parallel_tool_calls is True
+    assert caps.vision is False
+    assert caps.pdf is False
+
+
 def test_capabilities_via_provider():
     provider = OpenAIProvider(client=_FakeClient(_response()))
     caps = provider.capabilities("gpt-5.5")

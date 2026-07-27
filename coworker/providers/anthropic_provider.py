@@ -19,9 +19,11 @@ from chat.completions in ways the converters must absorb:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from typing import Any, Optional
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from .base import (
     AssistantTurn,
@@ -34,6 +36,81 @@ from .capabilities import capabilities_for
 
 # Required by the Messages API; a ceiling, not a spend target.
 DEFAULT_MAX_TOKENS = 16000
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+
+
+def normalize_anthropic_base_url(value: Optional[str]) -> Optional[str]:
+    """Return an Anthropic-compatible API *root*, or ``None`` for the official default.
+
+    The Anthropic SDK appends ``/v1/messages`` itself. Users commonly paste that full
+    endpoint (or ``/v1``), so those exact suffixes are stripped while tenant/path
+    prefixes are preserved. Invalid explicit values raise instead of silently falling
+    back to Anthropic, which could send a gateway token to the wrong host.
+    """
+
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if "\\" in raw or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise ValueError("Anthropic-compatible endpoint contains invalid characters.")
+
+    try:
+        parsed = urlsplit(raw)
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ValueError(
+            "Anthropic-compatible endpoint is not a valid URL."
+        ) from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not host:
+        raise ValueError(
+            "Anthropic-compatible endpoint must be an absolute http(s) URL."
+        )
+    if any(char.isspace() or ord(char) == 127 for char in host):
+        raise ValueError("Anthropic-compatible endpoint has an invalid host.")
+    if parsed.username or parsed.password:
+        raise ValueError("Anthropic-compatible endpoint must not contain credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            "Anthropic-compatible endpoint must not contain a query or fragment."
+        )
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("Anthropic-compatible endpoint has an invalid port.") from exc
+
+    if scheme == "http":
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host.lower() == "localhost"
+        if not loopback:
+            raise ValueError(
+                "Remote Anthropic-compatible endpoints must use HTTPS."
+            )
+
+    decoded_path = unquote(parsed.path)
+    if any(ord(char) < 32 or ord(char) == 127 for char in decoded_path):
+        raise ValueError("Anthropic-compatible endpoint path is invalid.")
+    if any(segment in {".", ".."} for segment in decoded_path.split("/")):
+        raise ValueError(
+            "Anthropic-compatible endpoint path must not contain . or .. segments."
+        )
+
+    path = parsed.path.rstrip("/")
+    for suffix in ("/v1/messages", "/v1/models", "/v1"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+            break
+    normalized = urlunsplit((scheme, parsed.netloc, path, "", "")).rstrip("/")
+    if (
+        scheme == "https"
+        and host.lower() == "api.anthropic.com"
+        and parsed.port in (None, 443)
+        and not path
+    ):
+        return None
+    return normalized
 
 # Extended thinking is ON by default (owner call 2026-07-23: no user-facing setting —
 # most users wouldn't know what a budget is; a per-turn composer control is future work).
@@ -63,6 +140,18 @@ _BUDGET_THINKING_PREFIXES = (
 
 def _uses_budget_thinking(model: str) -> bool:
     return model.startswith(_BUDGET_THINKING_PREFIXES)
+
+
+def _supports_default_claude_thinking(model: str) -> bool:
+    """Only enable Claude-specific thinking knobs for recognizable Claude ids.
+
+    An Anthropic-compatible gateway can expose a non-Claude deployment id. Speaking
+    the Messages protocol does not imply support for Anthropic's optional thinking
+    parameter, so unknown ids stay on the portable protocol subset unless callers
+    explicitly pass a thinking setting.
+    """
+
+    return model.startswith("claude-")
 
 
 # Fable/Mythos 5 run safety classifiers that can decline benign-adjacent requests
@@ -345,6 +434,7 @@ class AnthropicProvider(ProviderClient):
         *,
         default_model: str = "claude-sonnet-4-6",
         api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
         secrets: Any = None,
         thinking_budget: Optional[int] = None,
     ):
@@ -354,6 +444,7 @@ class AnthropicProvider(ProviderClient):
         # profile's optional field) opts every request into extended thinking.
         self._client = client
         self._api_key = api_key
+        self._base_url = normalize_anthropic_base_url(base_url)
         self._secrets = secrets
         self.default_model = default_model
         self.thinking_budget = thinking_budget or 0
@@ -369,7 +460,10 @@ class AnthropicProvider(ProviderClient):
                     "No Anthropic API key configured. Set ANTHROPIC_API_KEY in the environment, "
                     "or add your key in Manage → Configure Models."
                 )
-            self._client = Anthropic(api_key=key)
+            kwargs: dict[str, Any] = {"api_key": key}
+            if self._base_url:
+                kwargs["base_url"] = self._base_url
+            self._client = Anthropic(**kwargs)
         return self._client
 
     def _request_kwargs(
@@ -385,7 +479,11 @@ class AnthropicProvider(ProviderClient):
             stop = settings["stop"]
             settings["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
         filtered = {k: v for k, v in settings.items() if k in _SETTINGS_WHITELIST}
-        if self.thinking_budget > 0 and "thinking" not in filtered:
+        if (
+            self.thinking_budget > 0
+            and "thinking" not in filtered
+            and _supports_default_claude_thinking(model)
+        ):
             if _uses_budget_thinking(model):
                 filtered["thinking"] = {
                     "type": "enabled",
@@ -426,7 +524,7 @@ class AnthropicProvider(ProviderClient):
             model=model, messages=messages, tools=tools, settings=settings
         )
         client = self._ensure_client()
-        if _needs_refusal_fallback(model):
+        if self._base_url is None and _needs_refusal_fallback(model):
             response = client.beta.messages.create(
                 **kwargs,
                 betas=[_FALLBACK_BETA],
@@ -492,7 +590,7 @@ class AnthropicProvider(ProviderClient):
         )
         kwargs["stream"] = True
         client = self._ensure_client()
-        if _needs_refusal_fallback(model):
+        if self._base_url is None and _needs_refusal_fallback(model):
             events = client.beta.messages.create(
                 **kwargs,
                 betas=[_FALLBACK_BETA],
@@ -561,6 +659,14 @@ class AnthropicProvider(ProviderClient):
                 reason = getattr(last_message_delta, "stop_reason", None)
                 if reason:
                     stop_reason = reason
+            elif kind == "message_stop":
+                # Native Anthropic SSE terminates here; there is no OpenAI-style
+                # "[DONE]" marker to wait for.
+                break
+
+        close = getattr(events, "close", None)
+        if callable(close):
+            close()
 
         _raise_on_refusal(stop_reason, last_message_delta)
         tool_calls = []

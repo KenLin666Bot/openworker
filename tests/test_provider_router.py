@@ -396,8 +396,17 @@ def test_provider_builders(monkeypatch):
     from coworker.providers.registry import build_provider_client
 
     # anthropic and gemini are native: key resolution deferred to first call
-    p = build_provider_client("anthropic", {"api_key": "sk-ant-x"}, None)
+    p = build_provider_client(
+        "anthropic",
+        {
+            "api_key": "sk-ant-x",
+            "base_url": "https://gateway.example/team/v1/messages",
+        },
+        None,
+    )
     assert isinstance(p, AnthropicProvider) and p._api_key == "sk-ant-x"
+    assert p._base_url == "https://gateway.example/team"
+    assert build_provider_client("anthropic", {}, None)._base_url is None
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="Anthropic"):
         build_provider_client("anthropic", {}, None)._ensure_client()
@@ -449,6 +458,188 @@ def test_anthropic_gemini_provider_config(tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "AIza-env")
     provs = {p["name"]: p for p in mgr.get_providers()}
     assert provs["gemini"]["configured"] is True
+
+
+def test_anthropic_descriptor_exposes_optional_compatible_endpoint():
+    from coworker.providers.registry import get_descriptor
+
+    descriptor = get_descriptor("anthropic")
+    assert descriptor is not None
+    endpoint = next(f for f in descriptor.fields if f.key == "base_url")
+    assert endpoint.required is False
+    assert endpoint.secret is False
+    assert "Anthropic-compatible endpoint" in endpoint.label
+    assert "native Anthropic Messages API" in endpoint.help
+
+
+def test_anthropic_gateway_models_are_exact_and_drive_picker_default(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    from coworker.providers.registry import provider_descriptors
+
+    for descriptor in provider_descriptors():
+        if descriptor.env_key:
+            monkeypatch.delenv(descriptor.env_key, raising=False)
+
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    res = mgr.set_provider(
+        "anthropic",
+        {
+            "api_key": "gateway-token",
+            "base_url": "https://gateway.example/tenant/v1/messages/",
+        },
+        available_models=[
+            "vendor/claude:latest",
+            "claude-alias-20260727",
+            "vendor/claude:latest",
+            " padded-id ",
+            "",
+            None,
+        ],
+    )
+    assert res == {
+        "ok": True,
+        "provider": "anthropic",
+        "recommended_model": "vendor/claude:latest",
+    }
+
+    profile = mgr.secrets.get("provider:anthropic")
+    assert profile["base_url"] == "https://gateway.example/tenant"
+    assert profile["available_models"] == [
+        "vendor/claude:latest",
+        "claude-alias-20260727",
+    ]
+
+    providers = {p["name"]: p for p in mgr.get_providers()}
+    assert providers["anthropic"]["values"]["base_url"] == (
+        "https://gateway.example/tenant"
+    )
+    assert providers["anthropic"]["suggested_models"] == [
+        "vendor/claude:latest",
+        "claude-alias-20260727",
+    ]
+
+    settings = mgr.get_settings()
+    assert settings["model"] == "anthropic:vendor/claude:latest"
+    assert "anthropic:vendor/claude:latest" in settings["models"]
+    assert "anthropic:claude-alias-20260727" in settings["models"]
+    assert "anthropic:claude-fable-5" not in settings["models"]
+    assert (
+        settings["model_labels"]["anthropic:vendor/claude:latest"]
+        == "vendor/claude:latest"
+    )
+
+    # Returning to the official endpoint must not strand the custom gateway alias
+    # as the active default.
+    restored = mgr.set_provider("anthropic", {"base_url": ""})
+    assert restored["recommended_model"] == "claude-fable-5"
+    assert mgr.get_settings()["model"] == "anthropic:claude-fable-5"
+
+
+def test_anthropic_gateway_change_clears_models_and_blank_restores_official(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    from coworker.providers.registry import provider_descriptors
+
+    for descriptor in provider_descriptors():
+        if descriptor.env_key:
+            monkeypatch.delenv(descriptor.env_key, raising=False)
+
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    # Keep a working non-Anthropic default so stale gateway models are not retained
+    # solely by the manager's "active default is always selectable" invariant.
+    mgr.set_provider("openai", {"api_key": "sk-openai-test"})
+    assert mgr.model == "gpt-5.6-sol"
+
+    mgr.set_provider(
+        "anthropic",
+        {
+            "api_key": "gateway-token",
+            "base_url": "https://first.example/v1",
+        },
+        available_models=["first-gateway-model"],
+    )
+    assert "anthropic:first-gateway-model" in mgr.get_settings()["models"]
+
+    changed = mgr.set_provider(
+        "anthropic",
+        {"base_url": "https://second.example/v1/messages"},
+    )
+    assert changed["ok"] is True
+    profile = mgr.secrets.get("provider:anthropic")
+    assert profile["base_url"] == "https://second.example"
+    assert "available_models" not in profile
+    assert mgr._anthropic_gateway_models() == []
+    assert {
+        p["name"]: p for p in mgr.get_providers()
+    }["anthropic"]["suggested_models"] == []
+    assert all(
+        not model.startswith("anthropic:")
+        for model in mgr.get_settings()["models"]
+    )
+
+    restored = mgr.set_provider("anthropic", {"base_url": ""})
+    assert restored["ok"] is True
+    profile = mgr.secrets.get("provider:anthropic")
+    assert "base_url" not in profile
+    assert "available_models" not in profile
+    providers = {p["name"]: p for p in mgr.get_providers()}
+    assert "claude-fable-5" in providers["anthropic"]["suggested_models"]
+    assert "anthropic:claude-fable-5" in mgr.get_settings()["models"]
+
+
+def test_anthropic_gateway_can_use_environment_api_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-environment")
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    result = mgr.set_provider(
+        "anthropic",
+        {"base_url": "https://gateway.example/v1/messages"},
+        available_models=["gateway-model"],
+    )
+
+    assert result["ok"] is True
+    profile = mgr.secrets.get("provider:anthropic")
+    assert profile["base_url"] == "https://gateway.example"
+    assert profile["available_models"] == ["gateway-model"]
+    assert "api_key" not in profile
+
+
+def test_anthropic_verify_explicit_blank_endpoint_uses_official_api(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    from coworker.server.manager import SessionManager
+
+    mgr = SessionManager(data_dir=tmp_path)
+    mgr.secrets.put(
+        "provider:anthropic",
+        {
+            "api_key": "stored-token",
+            "base_url": "https://old-gateway.example",
+        },
+    )
+    captured: dict = {}
+
+    def fake_verify(name, *, api_key, base_url):
+        captured.update(name=name, api_key=api_key, base_url=base_url)
+        return {"ok": True}
+
+    monkeypatch.setattr("coworker.server.manager.verify_provider_key", fake_verify)
+    assert mgr.verify_provider("anthropic", {"base_url": ""}) == {"ok": True}
+    assert captured == {
+        "name": "anthropic",
+        "api_key": "stored-token",
+        "base_url": "",
+    }
 
 
 def test_first_configured_provider_wins_default(tmp_path, monkeypatch):
