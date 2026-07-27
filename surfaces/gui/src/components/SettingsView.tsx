@@ -39,6 +39,7 @@ import { ModelsTab } from "./ManageTabs";
 import { GalleryModal } from "./GalleryModal";
 import { PersonasTab } from "./PersonasTab";
 import { showPersonas } from "../flags";
+import { FORK_REPOSITORY, SELF_UPDATE_ENABLED } from "../buildFlavor";
 
 // Settings, restructured (Option 2) into a full-page surface that mirrors IntegrationsView's shell:
 // a left sub-nav (Appearance · Files · Models · Personas) + centered panel, replacing the old
@@ -458,7 +459,14 @@ function AppearanceSection() {
           <button className={BTN_BORDERED} onClick={runSetupAgain}>
             Run setup again
           </button>
-          {desktop && <UpdateInline />}
+          {desktop &&
+            (SELF_UPDATE_ENABLED ? (
+              <UpdateInline />
+            ) : (
+              <span className="text-[12px] text-muted">
+                Fork build · automatic updates are off ({FORK_REPOSITORY}).
+              </span>
+            ))}
         </div>
         <div className={FIELD_HELP}>Replays the first-run setup: model, first automation, tips.</div>
       </div>

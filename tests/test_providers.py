@@ -111,6 +111,15 @@ def test_capabilities_known_models():
     assert capabilities_for("deepseek-chat").tools is True
 
 
+def test_unknown_anthropic_compatible_model_uses_conservative_media_capabilities():
+    caps = capabilities_for("anthropic:gateway/deployment:latest")
+    assert caps.tools is True
+    assert caps.streaming is True
+    assert caps.parallel_tool_calls is True
+    assert caps.vision is False
+    assert caps.pdf is False
+
+
 def test_capabilities_via_provider():
     provider = OpenAIProvider(client=_FakeClient(_response()))
     caps = provider.capabilities("gpt-5.5")
@@ -310,6 +319,7 @@ def test_compat_builder_defaults_and_profile_override(monkeypatch):
     p = build_provider_client("zai", {"api_key": "zk"}, None)
     assert p._base_url == COMPAT_VENDORS["zai"]
     assert p._api_key == "zk"
+    assert p._provider_name == "zai"
 
     override = "https://open.bigmodel.cn/api/paas/v4"
     p2 = build_provider_client("zai", {"api_key": "zk", "base_url": override}, None)
@@ -347,7 +357,7 @@ def test_compat_models_route_and_get_tool_capabilities():
     for model in (
         "zai:glm-5.2",
         "deepseek:deepseek-v4-flash",
-        "kimi:kimi-k2.6",
+        "kimi:kimi-k3",
         "minimax:MiniMax-M2.5",
         "qwen:qwen3-max",
         "xai:grok-4.3",
@@ -392,6 +402,9 @@ def test_matrix_labels_and_custom_model_fallback():
     labels = model_labels()
     assert labels["together:zai-org/GLM-5.2"] == "GLM-5.2 · via Together"
     assert labels["zai:glm-5.2"] == "GLM-5.2 · Z AI"
+    assert labels["kimi:kimi-k3"] == "Kimi K3 · Moonshot"
+    kimi_k3 = capabilities_for("kimi:kimi-k3")
+    assert kimi_k3.tools and kimi_k3.vision and not kimi_k3.pdf
     # Deliberately small: agent-capable current models only (owner call, 2026-07-04).
     assert len(MATRIX) < 40
     assert all(e.caps.tools for e in MATRIX.values())
@@ -454,3 +467,204 @@ def test_complete_picks_up_reasoning_content():
     provider = OpenAIProvider(client=_FakeClient(SimpleNamespace(choices=[choice])))
     turn = provider.complete(model="deepseek-v4-pro", messages=[{"role": "user", "content": "x"}])
     assert turn.text == "Answer" and turn.reasoning == "deep thought"
+
+
+def test_kimi_k3_complete_preserves_reasoning_and_replays_it():
+    """K3 requires the complete assistant message on later turns. Keep reasoning display-only
+    in canonical history, with a private `_kimi` copy restored only on K3's wire."""
+    message = SimpleNamespace(
+        content="I will check.",
+        tool_calls=None,
+        reasoning_content="Need to inspect the file first.",
+    )
+    choice = SimpleNamespace(message=message, finish_reason="stop")
+    client = _FakeClient(SimpleNamespace(choices=[choice]))
+    provider = OpenAIProvider(client=client, provider_name="kimi")
+
+    turn = provider.complete(
+        model="kimi-k3", messages=[{"role": "user", "content": "Check this"}]
+    )
+    assert turn.reasoning == "Need to inspect the file first."
+    assert turn.extras == {
+        "_kimi": {"reasoning_content": "Need to inspect the file first."}
+    }
+
+    provider.complete(
+        model="kimi-k3",
+        messages=[
+            {"role": "user", "content": "Check this"},
+            {
+                "role": "assistant",
+                "content": turn.text,
+                "reasoning": turn.reasoning,
+                **turn.extras,
+            },
+            {"role": "user", "content": "Continue"},
+        ],
+    )
+    replayed = client.chat.completions.calls[1]["messages"][1]
+    assert replayed == {
+        "role": "assistant",
+        "content": "I will check.",
+        "reasoning_content": "Need to inspect the file first.",
+    }
+    assert "reasoning" not in replayed
+    assert "_kimi" not in replayed
+
+
+def test_kimi_k3_replays_reasoning_with_tool_calls_and_results():
+    tool_call = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(
+            name="read_file",
+            arguments=json.dumps({"path": "notes.txt"}),
+        ),
+    )
+    first_message = SimpleNamespace(
+        content=None,
+        tool_calls=[tool_call],
+        reasoning_content="I should inspect the file.",
+    )
+    first = SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=first_message, finish_reason="tool_calls")
+        ]
+    )
+    client = _FakeClient(first)
+    provider = OpenAIProvider(client=client, provider_name="kimi")
+    turn = provider.complete(
+        model="kimi-k3",
+        messages=[{"role": "user", "content": "Read notes.txt"}],
+        tools=_TOOLS,
+    )
+
+    canonical_calls = [
+        {
+            "id": call.id,
+            "type": "function",
+            "function": {
+                "name": call.name,
+                "arguments": json.dumps(call.arguments),
+            },
+        }
+        for call in turn.tool_calls
+    ]
+    provider.complete(
+        model="kimi-k3",
+        messages=[
+            {"role": "user", "content": "Read notes.txt"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": canonical_calls,
+                **turn.extras,
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "hello",
+            },
+        ],
+        tools=_TOOLS,
+    )
+    replayed = client.chat.completions.calls[1]["messages"]
+    assert replayed[1]["reasoning_content"] == "I should inspect the file."
+    assert replayed[1]["tool_calls"] == canonical_calls
+    assert replayed[2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "hello",
+    }
+
+
+def test_kimi_reasoning_sidecar_replays_across_kimi_models_only():
+    history = [
+        {
+            "role": "assistant",
+            "content": "previous",
+            "_kimi": {"reasoning_content": "private K3 history"},
+        }
+    ]
+    kimi_client = _FakeClient(_response(content="ok"))
+    kimi = OpenAIProvider(client=kimi_client, provider_name="kimi")
+    kimi.complete(model="kimi-k2.6", messages=history)
+    assert kimi_client.chat.completions.calls[0]["messages"] == [
+        {
+            "role": "assistant",
+            "content": "previous",
+            "reasoning_content": "private K3 history",
+        }
+    ]
+
+    other_client = _FakeClient(_response(content="ok"))
+    other = OpenAIProvider(client=other_client, provider_name="deepseek")
+    other.complete(model="deepseek-v4-pro", messages=history)
+    assert other_client.chat.completions.calls[0]["messages"] == [
+        {"role": "assistant", "content": "previous"}
+    ]
+
+
+def test_kimi_k3_normalizes_fixed_and_reasoning_settings():
+    client = _FakeClient(_response(content="ok"))
+    provider = OpenAIProvider(client=client, provider_name="kimi")
+    provider.complete(
+        model="kimi-k3",
+        messages=[{"role": "user", "content": "title"}],
+        temperature=0.2,
+        top_p=0.5,
+        n=2,
+        presence_penalty=1,
+        frequency_penalty=1,
+        reasoning_effort="none",
+        max_tokens=64,
+        max_completion_tokens=128,
+    )
+    sent = client.chat.completions.calls[0]
+    for fixed in (
+        "temperature",
+        "top_p",
+        "n",
+        "presence_penalty",
+        "frequency_penalty",
+    ):
+        assert fixed not in sent
+    assert sent["reasoning_effort"] == "low"
+    assert sent["max_completion_tokens"] == 128
+    assert "max_tokens" not in sent
+
+
+def test_kimi_k3_stream_preserves_and_replays_reasoning():
+    def rchunk(text):
+        delta = SimpleNamespace(content=None, tool_calls=None, reasoning_content=text)
+        return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)])
+
+    chunks = [rchunk("think "), rchunk("again"), _chunk(content="Done"), _chunk(finish="stop")]
+
+    class _CapturingStreamCompletions:
+        def __init__(self):
+            self.calls = []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return iter(chunks)
+
+    completions = _CapturingStreamCompletions()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    provider = OpenAIProvider(client=client, provider_name="kimi")
+    out = list(
+        provider.stream(
+            model="kimi-k3",
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": "Earlier",
+                    "_kimi": {"reasoning_content": "earlier thought"},
+                },
+                {"role": "user", "content": "Continue"},
+            ],
+        )
+    )
+    assert completions.calls[0]["messages"][0]["reasoning_content"] == "earlier thought"
+    final = out[-1].turn
+    assert final.reasoning == "think again"
+    assert final.extras == {"_kimi": {"reasoning_content": "think again"}}

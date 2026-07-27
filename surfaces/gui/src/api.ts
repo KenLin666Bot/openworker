@@ -1289,11 +1289,12 @@ export async function getProviders(): Promise<ProviderInfo[]> {
 export async function setProvider(
   name: string,
   fields: Record<string, string>,
+  availableModels?: string[],
 ): Promise<{ ok: boolean; error?: string; provider?: string; recommended_model?: string | null }> {
   const res = await fetch(`${httpBase()}/v1/providers`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, fields }),
+    body: JSON.stringify({ name, fields, available_models: availableModels }),
   });
   return res.json();
 }
@@ -1307,10 +1308,17 @@ export async function removeProvider(name: string): Promise<{ ok: boolean; error
 }
 
 /** Live read-only credential check (does NOT save the key). Triggered by the user's "Test" click. */
+export interface ProviderVerifyResult {
+  ok: boolean;
+  error?: string;
+  models?: string[];
+  normalized_base_url?: string | null;
+}
+
 export async function verifyProvider(
   name: string,
   fields: Record<string, string>,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<ProviderVerifyResult> {
   const res = await fetch(`${httpBase()}/v1/providers/verify`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

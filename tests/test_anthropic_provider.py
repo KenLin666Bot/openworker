@@ -13,6 +13,7 @@ from coworker.providers.anthropic_provider import (
     DEFAULT_MAX_TOKENS,
     convert_messages,
     convert_tools,
+    normalize_anthropic_base_url,
 )
 
 # -- fakes ------------------------------------------------------------------------
@@ -28,7 +29,7 @@ class _FakeClient:
         def create(**kwargs):
             self.kwargs = kwargs
             if kwargs.get("stream"):
-                return iter(events or [])
+                return events if events is not None else iter([])
             return response
 
         self.messages = SimpleNamespace(create=create)
@@ -351,6 +352,91 @@ def test_ensure_client_without_key_raises(monkeypatch):
         AnthropicProvider()._ensure_client()
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("https://api.anthropic.com", None),
+        ("https://api.anthropic.com/v1", None),
+        ("https://API.ANTHROPIC.COM:443/v1/messages", None),
+        ("https://gateway.example", "https://gateway.example"),
+        ("https://gateway.example/", "https://gateway.example"),
+        ("https://gateway.example/v1", "https://gateway.example"),
+        ("https://gateway.example/v1/", "https://gateway.example"),
+        ("https://gateway.example/v1/messages", "https://gateway.example"),
+        ("https://gateway.example/v1/messages/", "https://gateway.example"),
+        ("https://gateway.example/v1/models", "https://gateway.example"),
+        ("https://gateway.example/tenant/v1", "https://gateway.example/tenant"),
+        (
+            "https://gateway.example/tenant/v1/messages",
+            "https://gateway.example/tenant",
+        ),
+        ("https://gateway.example/api/v11", "https://gateway.example/api/v11"),
+        ("http://localhost:8080/v1", "http://localhost:8080"),
+        ("http://127.0.0.1:8080/v1/messages", "http://127.0.0.1:8080"),
+        ("http://[::1]:8080/v1/models", "http://[::1]:8080"),
+    ],
+)
+def test_normalize_anthropic_base_url(value, expected):
+    assert normalize_anthropic_base_url(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "gateway.example",
+        "ftp://gateway.example",
+        "http://gateway.example",
+        "https://user:pass@gateway.example",
+        "https://gateway.example?token=x",
+        "https://gateway.example#fragment",
+        "https://gateway.example\\v1",
+        "https://gateway.example/a/../b",
+        "https://gateway.example/%2e%2e/b",
+        "https://gateway.example:bad",
+        "https://bad host.example/v1",
+        "https://[not-an-ipv6-address]/v1",
+        "https://gateway.example/\npath",
+    ],
+)
+def test_normalize_anthropic_base_url_rejects_unsafe_values(value):
+    with pytest.raises(ValueError, match="Anthropic-compatible endpoint"):
+        normalize_anthropic_base_url(value)
+
+
+def test_sdk_client_receives_normalized_custom_base_url(monkeypatch):
+    captured: dict = {}
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("anthropic.Anthropic", FakeAnthropic)
+    provider = AnthropicProvider(
+        api_key="sk-ant-test",
+        base_url="https://gateway.example/tenant/v1/messages/",
+    )
+    provider._ensure_client()
+    assert captured == {
+        "api_key": "sk-ant-test",
+        "base_url": "https://gateway.example/tenant",
+    }
+
+
+def test_sdk_client_omits_base_url_for_official_anthropic(monkeypatch):
+    captured: dict = {}
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("anthropic.Anthropic", FakeAnthropic)
+    AnthropicProvider(api_key="sk-ant-test", base_url="   ")._ensure_client()
+    assert captured == {"api_key": "sk-ant-test"}
+
+
 # -- stream() ------------------------------------------------------------------------
 
 
@@ -455,11 +541,21 @@ def test_stream_passes_stream_flag():
 def test_registry_builds_native_anthropic_provider():
     from coworker.providers.registry import build_provider_client
 
-    provider = build_provider_client("anthropic", {"api_key": "sk-ant-x"}, None)
+    provider = build_provider_client(
+        "anthropic",
+        {
+            "api_key": "sk-ant-x",
+            "base_url": "https://gateway.example/team/v1/messages",
+        },
+        None,
+    )
     assert isinstance(provider, AnthropicProvider)
     assert provider._api_key == "sk-ant-x"
+    assert provider._base_url == "https://gateway.example/team"
     # no key in the profile is fine at build time — resolution is deferred to first call
-    assert isinstance(build_provider_client("anthropic", {}, None), AnthropicProvider)
+    official = build_provider_client("anthropic", {}, None)
+    assert isinstance(official, AnthropicProvider)
+    assert official._base_url is None
 
 
 def test_resolve_api_key_env_then_secrets(monkeypatch):
@@ -567,6 +663,17 @@ def test_thinking_config_is_model_family_aware():
     assert "thinking" not in client2.kwargs
 
 
+def test_unknown_gateway_model_does_not_receive_claude_specific_thinking_defaults():
+    client = _FakeClient(response=_text_response())
+    AnthropicProvider(client=client, thinking_budget=8192).complete(
+        model="gateway/deployment:latest",
+        messages=[{"role": "user", "content": "x"}],
+        temperature=0.2,
+    )
+    assert "thinking" not in client.kwargs
+    assert client.kwargs["temperature"] == 0.2
+
+
 def test_complete_parses_thinking_blocks_into_reasoning_and_sidecar():
     response = SimpleNamespace(
         content=[
@@ -668,6 +775,43 @@ def test_fable_requests_carry_server_side_fallback():
         model="claude-opus-4-8", messages=[{"role": "user", "content": "x"}]
     )
     assert "betas" not in client2.kwargs and "fallbacks" not in client2.kwargs
+
+
+def test_custom_gateway_never_receives_anthropic_server_side_fallback_beta():
+    client = _FakeClient(response=_text_response())
+    AnthropicProvider(
+        client=client,
+        base_url="https://gateway.example/v1/messages",
+        thinking_budget=8192,
+    ).complete(
+        model="claude-fable-5",
+        messages=[{"role": "user", "content": "x"}],
+    )
+    assert "betas" not in client.kwargs
+    assert "fallbacks" not in client.kwargs
+
+    stream_client = _FakeClient(
+        events=[
+            SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+            ),
+            SimpleNamespace(type="message_stop"),
+        ]
+    )
+    chunks = list(
+        AnthropicProvider(
+            client=stream_client,
+            base_url="https://gateway.example",
+            thinking_budget=8192,
+        ).stream(
+            model="claude-mythos-5",
+            messages=[{"role": "user", "content": "x"}],
+        )
+    )
+    assert chunks[-1].turn.finish_reason == "stop"
+    assert "betas" not in stream_client.kwargs
+    assert "fallbacks" not in stream_client.kwargs
 
 
 def test_whole_chain_refusal_raises_friendly_error():

@@ -8,8 +8,9 @@ model string and builds (and caches) its client from the matching SecretStore pr
 
 Today: `openai` (the default, with an optional custom endpoint that covers Azure OpenAI's
 `/openai/v1` and any OpenAI-compliant gateway), `anthropic` (native Messages API via
-`AnthropicProvider`), `gemini` (native Google GenAI API via `GeminiProvider`), and `ollama`
-(local, OpenAI-compatible `/v1`). Bedrock/Vertex auth for Claude is future work.
+`AnthropicProvider`, including configurable Anthropic-compatible endpoints), `gemini`
+(native Google GenAI API via `GeminiProvider`), and `ollama` (local, OpenAI-compatible
+`/v1`). Native Bedrock/Vertex/Azure authentication for Claude is separate future work.
 """
 
 from __future__ import annotations
@@ -18,7 +19,11 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from .anthropic_provider import AnthropicProvider
+from .anthropic_provider import (
+    DEFAULT_ANTHROPIC_BASE_URL,
+    AnthropicProvider,
+    normalize_anthropic_base_url,
+)
 from .base import ProviderClient
 from .gemini_provider import GeminiProvider
 from .openai_provider import OpenAIProvider
@@ -111,12 +116,16 @@ def _build_anthropic(profile: dict[str, Any], secrets: Any) -> ProviderClient:
     from .anthropic_provider import DEFAULT_THINKING_BUDGET
 
     api_key = ((profile or {}).get("api_key") or "").strip() or None
+    base_url = normalize_anthropic_base_url((profile or {}).get("base_url"))
     try:
         thinking_budget = int(str((profile or {}).get("thinking_budget") or "").strip())
     except ValueError:
         thinking_budget = DEFAULT_THINKING_BUDGET
     return AnthropicProvider(
-        api_key=api_key, secrets=secrets, thinking_budget=thinking_budget
+        api_key=api_key,
+        base_url=base_url,
+        secrets=secrets,
+        thinking_budget=thinking_budget,
     )
 
 
@@ -133,7 +142,12 @@ def _build_ollama(profile: dict[str, Any], secrets: Any) -> ProviderClient:
     return OpenAIProvider(api_key="ollama", base_url=base_url)
 
 
-def _openai_compat(vendor: str, default_base_url: str, env_key: Optional[str] = None):
+def _openai_compat(
+    provider_name: str,
+    vendor: str,
+    default_base_url: str,
+    env_key: Optional[str] = None,
+):
     """Builder factory for vendors reached through their OpenAI-compatible API (Z AI, DeepSeek,
     Kimi, MiniMax, Qwen, xAI, Mistral). The key is resolved from the vendor's OWN profile (or its
     env var) — deliberately NOT from the OpenAI env/SecretStore fallback, so a configured OpenAI
@@ -150,7 +164,11 @@ def _openai_compat(vendor: str, default_base_url: str, env_key: Optional[str] = 
             raise RuntimeError(
                 f"No {vendor} API key configured — add it in Settings ▸ Models."
             )
-        return OpenAIProvider(api_key=api_key, base_url=base_url)
+        return OpenAIProvider(
+            api_key=api_key,
+            base_url=base_url,
+            provider_name=provider_name,
+        )
 
     return build
 
@@ -186,7 +204,7 @@ def _compat(
                 or f"Prefilled with {vendor}'s official endpoint; edit only for a regional or proxy variant.",
             ),
         ],
-        build=_openai_compat(vendor, base_url, env_key),
+        build=_openai_compat(name, vendor, base_url, env_key),
         recommended_model=recommended_model,
         env_key=env_key,
         blurb=f"Uses {vendor}'s OpenAI-compatible API — the endpoint is prefilled, just add your key.",
@@ -229,12 +247,25 @@ DESCRIPTORS: list[ProviderDescriptor] = [
                 secret=True,
                 placeholder="sk-ant-…",
             ),
+            ProviderField(
+                "base_url",
+                "Anthropic-compatible endpoint (optional)",
+                secret=False,
+                required=False,
+                placeholder="https://gateway.example.com",
+                help=(
+                    "Enter the gateway root. A trailing /v1 or /v1/messages is removed "
+                    "automatically. Leave blank for api.anthropic.com. This expects the "
+                    "native Anthropic Messages API, not OpenAI Chat Completions."
+                ),
+            ),
             # No thinking_budget field (owner call 2026-07-23): extended thinking is
             # on by default; the profile key stays a hidden override (0 = off).
         ],
         build=_build_anthropic,
         recommended_model="claude-fable-5",
         env_key="ANTHROPIC_API_KEY",
+        blurb="Uses the native Anthropic Messages API, with an optional Anthropic-compatible endpoint.",
     ),
     ProviderDescriptor(
         name="gemini",
@@ -274,7 +305,7 @@ DESCRIPTORS: list[ProviderDescriptor] = [
         "kimi",
         "Kimi (Moonshot AI)",
         base_url="https://api.moonshot.ai/v1",
-        recommended_model="kimi-k2.6",
+        recommended_model="kimi-k3",
         env_key="MOONSHOT_API_KEY",
         endpoint_help="Prefilled with Moonshot's international endpoint. China mainland: https://api.moonshot.cn/v1",
     ),
@@ -410,10 +441,16 @@ def verify_provider_key(
     key = (api_key or "").strip()
     try:
         if name == "anthropic":
+            root = normalize_anthropic_base_url(base_url)
             resp = httpx.get(
-                "https://api.anthropic.com/v1/models",
-                headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                (root or DEFAULT_ANTHROPIC_BASE_URL) + "/v1/models",
+                headers={
+                    "x-api-key": key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
                 timeout=timeout,
+                follow_redirects=False,
             )
         elif name == "gemini":
             resp = httpx.get(
@@ -438,6 +475,8 @@ def verify_provider_key(
                 headers={"Authorization": f"Bearer {key}"},
                 timeout=timeout,
             )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     except Exception as exc:  # DNS/connection/timeout — never let it bubble to a 500
         return {
             "ok": False,
@@ -445,6 +484,45 @@ def verify_provider_key(
         }
 
     if resp.status_code < 300:
+        if name == "anthropic":
+            try:
+                payload = resp.json()
+            except Exception:
+                return {
+                    "ok": False,
+                    "error": "Anthropic-compatible /v1/models did not return JSON.",
+                }
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if rows is None and isinstance(payload, dict):
+                rows = payload.get("models")
+            models: list[str] = []
+            for row in rows if isinstance(rows, list) else []:
+                model_id = row if isinstance(row, str) else (
+                    row.get("id") if isinstance(row, dict) else None
+                )
+                if (
+                    isinstance(model_id, str)
+                    and model_id
+                    and model_id == model_id.strip()
+                    and len(model_id) <= 512
+                    and not any(
+                        ord(char) < 32 or ord(char) == 127 for char in model_id
+                    )
+                    and model_id not in models
+                ):
+                    models.append(model_id)
+            if not models:
+                return {
+                    "ok": False,
+                    "error": (
+                        "Anthropic-compatible /v1/models returned no usable model IDs."
+                    ),
+                }
+            return {
+                "ok": True,
+                "models": models,
+                "normalized_base_url": root,
+            }
         return {"ok": True}
     if resp.status_code in (401, 403):
         if name == "ollama":
@@ -455,4 +533,11 @@ def verify_provider_key(
             "ok": False,
             "error": "Reached the server, but no OpenAI-compatible /v1 API there.",
         }
+    if resp.status_code == 404 and name == "anthropic":
+        return {
+            "ok": False,
+            "error": "Reached the endpoint, but it has no Anthropic-compatible /v1/models.",
+        }
+    if resp.status_code == 429:
+        return {"ok": False, "error": f"{d.title} rate-limited the verification request."}
     return {"ok": False, "error": f"{d.title} returned HTTP {resp.status_code}."}

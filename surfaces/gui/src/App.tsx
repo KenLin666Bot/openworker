@@ -56,6 +56,7 @@ import { ApprovalCard } from "./components/ApprovalCard";
 import { DirectoryRequestCard } from "./components/DirectoryRequestCard";
 import { PlanCard } from "./components/PlanCard";
 import { WorkspaceTrustPrompt } from "./components/WorkspaceTrustPrompt";
+import { SELF_UPDATE_ENABLED } from "./buildFlavor";
 
 const newId = () =>
   (crypto as any).randomUUID ? crypto.randomUUID().slice(0, 12) : Math.random().toString(36).slice(2, 14);
@@ -1166,8 +1167,8 @@ export function App() {
           <span /><span /><span />
         </div>
       )}
-      {/* Desktop-only auto-update prompt (15s after boot, then every 30 min; inert in browser). */}
-      <UpdateBanner />
+      {/* Fork releases need their own updater signing key before this can be enabled. */}
+      {SELF_UPDATE_ENABLED && <UpdateBanner />}
       {/* UX-026: automation-start toast — quiet panel, neutral dot/drain, accent only
           on the action (rev 2); auto-dismisses with the 5s drain bar. */}
       {runToast && (

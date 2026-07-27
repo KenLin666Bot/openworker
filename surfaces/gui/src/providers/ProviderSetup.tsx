@@ -5,6 +5,7 @@ import {
   setProvider,
   verifyProvider,
   type ProviderInfo,
+  type ProviderVerifyResult,
 } from "../api";
 import { openExternal } from "../tauri";
 import { PROVIDER_LOGOS, providerRank } from "./logos";
@@ -151,12 +152,35 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
   const runTestAndSave = async (): Promise<boolean> => {
     if (!sel) return false;
     setVerify({ state: "testing" });
-    const res = await verifyProvider(sel, fields).catch(() => ({ ok: false, error: "unreachable" }));
+    const res = await verifyProvider(sel, fields).catch(
+      (): ProviderVerifyResult => ({ ok: false, error: "unreachable" }),
+    );
     if (!res.ok) {
       setVerify({ state: "error", msg: res.error || "couldn't verify" });
       return false;
     }
-    if (dirty || !info?.configured) await setProvider(sel, fields).catch(() => {});
+    // Endpoint verification may canonicalize a gateway URL (for example by removing
+    // the SDK-owned /v1/messages suffix). Save that exact root together with the exact
+    // model IDs discovered by the gateway; neither value is inferred in the client.
+    const verifiedFields = { ...fields };
+    if (res.normalized_base_url !== undefined)
+      verifiedFields.base_url = res.normalized_base_url ?? "";
+    const shouldSave =
+      dirty ||
+      !info?.configured ||
+      res.models !== undefined ||
+      res.normalized_base_url !== undefined;
+    if (shouldSave) {
+      const saved = await setProvider(sel, verifiedFields, res.models).catch(() => ({
+        ok: false,
+        error: "couldn't save the verified provider",
+      }));
+      if (!saved.ok) {
+        setVerify({ state: "error", msg: saved.error || "couldn't save the verified provider" });
+        return false;
+      }
+    }
+    setFields(verifiedFields);
     if (!info?.needs_key) setKeylessOk((s) => new Set(s).add(sel));
     setVerify({ state: "ok" });
     setDirty(false);
@@ -182,7 +206,10 @@ export function useProviderSetup(opts?: { onSaved?: () => void }): ProviderSetup
   const saveField = async (key: string) => {
     if (!sel || !info?.configured) return;
     const spec = info.fields.find((f) => f.key === key);
-    if (!spec || spec.secret) return;
+    // A custom API root changes where credentials and requests are sent, so it must
+    // take the explicit Test → verify → save path. Other optional non-secret fields
+    // retain their lightweight blur-save behavior.
+    if (!spec || spec.secret || key === "base_url") return;
     const current = (fields[key] || "").trim();
     const stored = (info.values?.[key] || "").trim();
     if (current === stored) return;
@@ -446,7 +473,6 @@ export function ProviderForm({
                 value={ps.fields[ep.key] || ""}
                 data-testid={`${tp}-field-${ep.key}`}
                 onChange={(e) => ps.setFieldValue(ep.key, e.target.value)}
-                onBlur={() => void ps.saveField(ep.key)}
               />
               {ps.fieldSaved === ep.key && (
                 <span

@@ -31,6 +31,9 @@ _AGENTIC = ModelCapabilities(
 _AGENTIC_VISION = ModelCapabilities(
     tools=True, vision=True, pdf=True, parallel_tool_calls=True, streaming=True
 )
+_AGENTIC_COMPAT_VISION = ModelCapabilities(
+    tools=True, vision=True, pdf=False, parallel_tool_calls=True, streaming=True
+)
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,9 @@ MATRIX: dict[str, ModelEntry] = {
     "zai:glm-5.2": ModelEntry("GLM-5.2 · Z AI"),
     "deepseek:deepseek-v4-flash": ModelEntry("DeepSeek V4 Flash · DeepSeek"),
     "deepseek:deepseek-v4-pro": ModelEntry("DeepSeek V4 Pro · DeepSeek"),
+    # Kimi K3 (2026-07-16): native image understanding + tools over Moonshot's
+    # OpenAI-compatible Chat Completions API. PDFs still use the local fallback.
+    "kimi:kimi-k3": ModelEntry("Kimi K3 · Moonshot", _AGENTIC_COMPAT_VISION),
     "kimi:kimi-k2.6": ModelEntry("Kimi K2.6 · Moonshot"),
     "minimax:MiniMax-M2.5": ModelEntry("MiniMax M2.5 · MiniMax"),
     "qwen:qwen3-max": ModelEntry("Qwen3 Max · Alibaba"),

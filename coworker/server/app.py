@@ -1306,7 +1306,11 @@ def create_app(manager: SessionManager) -> FastAPI:
         name = (body or {}).get("name", "")
         if not name:
             return {"ok": False, "error": "name required"}
-        return manager.set_provider(name, (body or {}).get("fields"))
+        return manager.set_provider(
+            name,
+            (body or {}).get("fields"),
+            (body or {}).get("available_models"),
+        )
 
     @app.delete("/v1/providers/{name}")
     def providers_remove(name: str) -> dict[str, Any]:

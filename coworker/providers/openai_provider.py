@@ -59,18 +59,95 @@ def _delta_reasoning(obj: Any) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
-def _strip_foreign_sidecars(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop provider-private message sidecars (underscore-prefixed keys, e.g. `_gemini`
-    thought signatures — see providers/base.py): they belong to other providers, and the
-    OpenAI wire (and its compat servers) rejects unknown message fields."""
-    return [
-        (
-            {k: v for k, v in m.items() if not k.startswith("_")}
-            if any(k.startswith("_") for k in m)
-            else m
+def _prepare_messages(
+    messages: list[dict[str, Any]], *, replay_kimi_reasoning: bool = False
+) -> list[dict[str, Any]]:
+    """Strip foreign sidecars and restore the current provider's wire-only history.
+
+    Underscore-prefixed keys are private canonical-history sidecars and must never reach an
+    OpenAI-compatible endpoint directly. Moonshot thinking models are the exception in
+    *meaning*, not shape: the `_kimi.reasoning_content` sidecar is converted back to the
+    public `reasoning_content` assistant-message field because these models require their
+    complete assistant messages to be replayed in multi-turn and tool-call conversations.
+    """
+    display_sidecars = {"source", "ts", "reasoning"}
+    prepared: list[dict[str, Any]] = []
+    for message in messages:
+        clean = (
+            {
+                k: v
+                for k, v in message.items()
+                if not k.startswith("_") and k not in display_sidecars
+            }
+            if any(
+                k.startswith("_") or k in display_sidecars
+                for k in message
+            )
+            else message
         )
-        for m in messages
-    ]
+        if replay_kimi_reasoning and message.get("role") == "assistant":
+            sidecar = message.get("_kimi")
+            reasoning = (
+                sidecar.get("reasoning_content")
+                if isinstance(sidecar, dict)
+                else None
+            )
+            if isinstance(reasoning, str) and reasoning:
+                # `clean` can alias `message` when it had no private keys; copy before
+                # adding a wire-only field so canonical history is never mutated.
+                clean = dict(clean)
+                clean["reasoning_content"] = reasoning
+        prepared.append(clean)
+    return prepared
+
+
+_KIMI_K3_FIXED_SETTINGS = {
+    "temperature",
+    "top_p",
+    "n",
+    "presence_penalty",
+    "frequency_penalty",
+}
+
+
+def _is_kimi(provider_name: str) -> bool:
+    return provider_name == "kimi"
+
+
+def _is_kimi_k3(provider_name: str, model: str) -> bool:
+    return _is_kimi(provider_name) and model.split(":", 1)[-1].lower() == "kimi-k3"
+
+
+def _normalize_kimi_k3_kwargs(
+    kwargs: dict[str, Any], *, provider_name: str
+) -> None:
+    """Honor K3's request contract without leaking the policy to other compat vendors.
+
+    K3 fixes its sampling values server-side and recommends omitting them. It always thinks,
+    so OpenWorker's generic title-generation `reasoning_effort="none"` becomes the closest
+    supported value (`low`). K3 also documents `max_completion_tokens`, not `max_tokens`.
+    """
+    if not _is_kimi_k3(provider_name, str(kwargs.get("model", ""))):
+        return
+    for key in _KIMI_K3_FIXED_SETTINGS:
+        kwargs.pop(key, None)
+    if kwargs.get("reasoning_effort") == "none":
+        kwargs["reasoning_effort"] = "low"
+    if "max_tokens" in kwargs:
+        if "max_completion_tokens" not in kwargs:
+            kwargs["max_completion_tokens"] = kwargs["max_tokens"]
+        kwargs.pop("max_tokens")
+
+
+def _kimi_reasoning_extras(
+    *, provider_name: str, model: str, reasoning: Optional[str]
+) -> dict[str, Any]:
+    # K3 always thinks; K2.5/K2.6 can think. All Moonshot reasoning responses use the
+    # same complete-assistant-message replay contract, while non-thinking turns simply
+    # produce no sidecar.
+    if _is_kimi(provider_name) and reasoning:
+        return {"_kimi": {"reasoning_content": reasoning}}
+    return {}
 
 
 _MAX_TOKENS_ERROR = "'max_tokens' is not supported"
@@ -103,6 +180,7 @@ class OpenAIProvider(ProviderClient):
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         secrets: Any = None,
+        provider_name: str = "openai",
     ):
         # The SDK client is built lazily on first use, NOT at construction. This lets an engine
         # be assembled before any key exists — the desktop app lets you enter the key in Settings
@@ -117,6 +195,7 @@ class OpenAIProvider(ProviderClient):
         self._api_key = api_key
         self._base_url = base_url
         self._secrets = secrets
+        self._provider_name = provider_name
         self.default_model = default_model
 
     def _ensure_client(self) -> Any:
@@ -146,11 +225,15 @@ class OpenAIProvider(ProviderClient):
     ) -> AssistantTurn:
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _strip_foreign_sidecars(messages),
+            "messages": _prepare_messages(
+                messages,
+                replay_kimi_reasoning=_is_kimi(self._provider_name),
+            ),
             **settings,
         }
         if tools:
             kwargs["tools"] = tools
+        _normalize_kimi_k3_kwargs(kwargs, provider_name=self._provider_name)
         _pin_reasoning_effort(kwargs)
 
         client = self._ensure_client()
@@ -168,12 +251,18 @@ class OpenAIProvider(ProviderClient):
         text = getattr(message, "content", None)
         tool_calls = _parse_tool_calls(getattr(message, "tool_calls", None))
         text, tool_calls = _maybe_salvage_tool_calls(text, tool_calls, tools=tools)
+        reasoning = _delta_reasoning(message)
         return AssistantTurn(
             text=text,
             tool_calls=tool_calls,
             finish_reason=getattr(choice, "finish_reason", None),
             raw=response,
-            reasoning=_delta_reasoning(message),
+            reasoning=reasoning,
+            extras=_kimi_reasoning_extras(
+                provider_name=self._provider_name,
+                model=model,
+                reasoning=reasoning,
+            ),
         )
 
     def capabilities(self, model: str) -> ModelCapabilities:
@@ -189,12 +278,16 @@ class OpenAIProvider(ProviderClient):
     ):
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": _strip_foreign_sidecars(messages),
+            "messages": _prepare_messages(
+                messages,
+                replay_kimi_reasoning=_is_kimi(self._provider_name),
+            ),
             "stream": True,
             **settings,
         }
         if tools:
             kwargs["tools"] = tools
+        _normalize_kimi_k3_kwargs(kwargs, provider_name=self._provider_name)
         _pin_reasoning_effort(kwargs)
         client = self._ensure_client()
 
@@ -262,6 +355,11 @@ class OpenAIProvider(ProviderClient):
                 tool_calls=tool_calls,
                 finish_reason=finish_reason,
                 reasoning="".join(reasoning_parts) or None,
+                extras=_kimi_reasoning_extras(
+                    provider_name=self._provider_name,
+                    model=model,
+                    reasoning="".join(reasoning_parts) or None,
+                ),
             )
         )
 

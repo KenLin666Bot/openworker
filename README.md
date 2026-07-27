@@ -54,6 +54,10 @@ Model access is yours: pick a provider, paste your key, switch anytime. Supporte
 
 **OpenAI · Anthropic · Google Gemini · Inkling (Thinking Machines) · GLM (Z.ai) · DeepSeek · Kimi (Moonshot) · Qwen · MiniMax · Mistral · Grok (xAI)** - plus open-weight models via **Together** and **Fireworks**, and fully local models via **Ollama**.
 
+Claude can also use a runtime-configured **Anthropic-compatible endpoint** that implements
+the native Messages API and `x-api-key` authentication. This does not replace the separate
+authentication integrations required for native Bedrock, Vertex, or Azure deployments.
+
 A curated model list marks what we've verified for tool-calling work. Adding any model string works at your own risk.
 
 ## Privacy
